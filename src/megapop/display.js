@@ -24,6 +24,14 @@ const megapop = require('../api/megapop');
 
 const STATE_FILE = path.join(config.paths.data, 'megapop-display.json');
 const KEYS = ['pool', 'jackpot', 'second', 'tickets', 'ends'];
+// Name prefixes used to recognise our own channels after the state file is lost.
+const CHANNEL_PREFIX = {
+  pool: '🎰 Prize Pool',
+  jackpot: '🥇 Mega Prize',
+  second: '🥈 Super Prize',
+  tickets: '🎟️ Pop Tickets',
+  ends: '⏰',
+};
 // Discord allows ~2 renames / 10 min / channel. One rename per 5 min stays safely inside that.
 const MIN_RENAME_GAP_MS = 5 * 60 * 1000;
 
@@ -76,7 +84,7 @@ function endLabel(ms) {
 
 function channelNames(s) {
   let ends;
-  if (s.status === megapop.STATUS.ACCUMULATING) ends = `⏰ Ends: ${endLabel(s.endAtMs)}`;
+  if (s.status === megapop.STATUS.ACCUMULATING) ends = `⏰ Epoch ${s.epoch} ends: ${endLabel(s.endAtMs)}`;
   else if (s.status === megapop.STATUS.PENDING_DRAW) ends = '⏰ Draw: pending';
   else if (s.status === megapop.STATUS.DRAWING) ends = '⏰ Drawing now…';
   else ends = '⏰ Draw complete';
@@ -177,6 +185,26 @@ class MegaPopDisplay {
     }
   }
 
+  async findExistingCategory(guild) {
+    const all = await guild.channels.fetch();
+    const name = config.megapop.categoryName;
+    const matches = [...all.values()]
+      .filter((c) => c && c.type === ChannelType.GuildCategory && c.name === name)
+      .sort((a, b) => a.position - b.position);
+    return matches[0] || null;
+  }
+
+  findExistingVoice(guild, category, key) {
+    const prefix = CHANNEL_PREFIX[key];
+    const kids = guild.channels.cache.filter(
+      (c) =>
+        c.parentId === category.id &&
+        c.type === ChannelType.GuildVoice &&
+        (c.name.startsWith(prefix) || c.name === `🎰 MegaPop ${key}`)
+    );
+    return kids.first() || null;
+  }
+
   async ensureChannels(guild) {
     const state = this.state;
     state.guildId = guild.id;
@@ -203,6 +231,16 @@ class MegaPopDisplay {
 
     let category = await this.fetchChannel(guild, config.megapop.categoryId || state.categoryId);
     if (!category) {
+      // The state file is lost on redeploy (ephemeral disk) — reuse a category we made earlier
+      // instead of creating a new one every start.
+      category = await this.findExistingCategory(guild);
+      if (category) {
+        state.categoryId = category.id;
+        saveState(state);
+        console.log('[megapop] re-adopted existing category', category.id);
+      }
+    }
+    if (!category) {
       category = await guild.channels.create({
         name: config.megapop.categoryName,
         type: ChannelType.GuildCategory,
@@ -218,7 +256,15 @@ class MegaPopDisplay {
     await this.enforceLock(category, everyoneId);
 
     for (const key of KEYS) {
-      const existing = await this.fetchChannel(guild, state.channels[key]);
+      let existing = await this.fetchChannel(guild, state.channels[key]);
+      if (!existing) {
+        existing = this.findExistingVoice(guild, category, key);
+        if (existing) {
+          state.channels[key] = existing.id;
+          saveState(state);
+          console.log(`[megapop] re-adopted voice channel ${key}`, existing.id);
+        }
+      }
       if (existing) {
         await this.enforceLock(existing, everyoneId);
         continue;
@@ -326,6 +372,19 @@ class MegaPopDisplay {
     let message = null;
     if (this.state.messageId && this.state.textChannelId === channel.id) {
       message = await channel.messages.fetch(this.state.messageId).catch(() => null);
+    }
+    if (!message) {
+      // State lost on redeploy: look for our own earlier embed among the pinned messages.
+      const pins = await channel.messages.fetchPinned().catch(() => null);
+      message =
+        pins?.find(
+          (m) => m.author.id === this.client.user.id && m.embeds[0]?.title?.startsWith('🎰 MegaPop')
+        ) || null;
+      if (message) {
+        this.state.messageId = message.id;
+        this.state.textChannelId = channel.id;
+        saveState(this.state);
+      }
     }
 
     if (message) {
