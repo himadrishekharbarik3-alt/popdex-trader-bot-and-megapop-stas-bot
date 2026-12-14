@@ -54,12 +54,33 @@ const WALLET_BAIT = [
   /free\s+nitro/i, /air\s?drop/i, /claim\s+(your|the|my|free|now|reward)/i,
   /(verify|connect|validate|sync)\s+(your\s+|the\s+)?wallet/i,
   /seed\s+phrase|recovery\s+phrase|private\s+key/i,
+  // Fake support: "communicate here with live Mod", "reach out to support"
+  /live\s+(mod|moderator|support|agent|admin)/i,
+  /(communicate|reach\s+out|chat|talk|speak|contact)\s+(here\s+)?(with|to)\s+(a\s+|the\s+|our\s+)?(mod|moderator|support|admin)/i,
 ];
 
 const TLD_FOR_BARE = [
   'com', 'net', 'org', 'io', 'gg', 'xyz', 'co', 'me', 'app', 'dev', 'info', 'biz', 'ru', 'cn',
   ...SUSPICIOUS_TLDS,
 ].join('|');
+
+// Your own server's invite codes (ANTISCAM_ALLOWED_INVITES=abc123,popdex). All other invites are flagged.
+const ALLOWED_INVITES = new Set(
+  String(process.env.ANTISCAM_ALLOWED_INVITES || '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean)
+);
+
+const INVITE_RE = /^(?:[a-z]+:\/*)?(?:www\.)?(?:discord\.gg\/|discord(?:app)?\.com\/invite\/)([a-z0-9-]+)/i;
+
+// [www.safe-site.com](https://other-site.com): the text shows one domain, the click opens another.
+function hasMaskedLink(text) {
+  const re = /\[([^\]]+)\]\(\s*<?([^)\s>]+)/g;
+  for (const [, label, target] of normalizeText(text).matchAll(re)) {
+    const shown = label.match(/(?:[a-z0-9-]+\.)+[a-z]{2,}/i);
+    const real = parseHost(target);
+    if (shown && real && registrable(shown[0].toLowerCase()) !== registrable(real.host)) return true;
+  }
+  return false;
+}
 
 // ---- helpers -----------------------------------------------------------------
 
@@ -205,12 +226,20 @@ function scoreLink(raw) {
     if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) add(2, 'Raw IP address link', true);
     if (url.username || url.password) add(2, 'Credentials in URL (user@host trick)', true);
 
+    // "rebrand\uFF61ly": a look-alike dot in the domain is only used to dodge filters
+    const authority = raw.replace(/^[a-z]+:\/*/i, '').split(/[/?#]/)[0];
+    if (/[\u3002\uFF0E\uFF61][a-z]/i.test(authority)) add(3, 'Disguised dot in the domain', true);
+
     const tld = host.split('.').pop();
     if (SUSPICIOUS_TLDS.has(tld)) add(1, `Suspicious TLD .${tld}`);
     if ((host.match(/-/g) || []).length >= 3) add(1, 'Many hyphens in domain');
     if (host.split('.').length >= 5) add(1, 'Excessive subdomains');
     if (SHORTENERS.has(reg)) add(1, 'URL shortener (hides real destination)');
   }
+
+  const invite = raw.match(INVITE_RE);
+  if (invite && !ALLOWED_INVITES.has(invite[1].toLowerCase())) add(2, 'Discord invite to another server', true);
+  if (SHORTENERS.has(registrable(host))) add(2, 'Shortened link hides the real destination', true);
 
   return { url: raw, host, official, score, strong, reasons };
 }
@@ -235,7 +264,11 @@ function analyze(text) {
   if (phraseHits) context.push(`Scam-style wording (${phraseHits} match${phraseHits > 1 ? 'es' : ''})`);
   if (massPing && links.length) context.push('@everyone/@here ping together with a link');
 
-  const bait = WALLET_BAIT.some((re) => re.test(text));
+  // Catch "SUPP0RT TICK\u00a3T" style spelling.
+  const plain = String(text || '').normalize('NFKC').replace(/0/g, 'o').replace(/\u00a3/g, 'e');
+  const bait =
+    WALLET_BAIT.some((re) => re.test(text)) || /support\s+ticket|open\s+a\s+\W*ticket|help\s*desk/i.test(plain);
+  const masked = hasMaskedLink(text);
 
   const flaggedLinks = links
     .map((l) => {
@@ -244,7 +277,11 @@ function analyze(text) {
       // Context only helps push a link over the line, it never flags on its own.
       if (bait && !l.official) {
         score += 2;
-        reasons.push('Wallet / claim wording next to an unofficial link');
+        reasons.push('Wallet, claim or fake-support wording next to an unofficial link');
+      }
+      if (masked && !l.official) {
+        score += 3;
+        reasons.push('Link text shows a different site than it opens');
       }
       if (score > 0 || l.strong) {
         score += context.length;
