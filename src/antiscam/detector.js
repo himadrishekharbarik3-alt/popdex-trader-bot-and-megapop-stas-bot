@@ -27,7 +27,7 @@ const OFFICIAL = new Set([
 // Brands scammers imitate. A host that contains/resembles one of these but is
 // not on an official domain gets flagged.
 const BRANDS = [
-  'discord', 'discordapp', 'nitro', 'steam', 'metamask',
+  'popdex', 'discord', 'discordapp', 'nitro', 'steam', 'metamask',
   'opensea', 'binance', 'coinbase', 'trustwallet', 'phantom', 'uniswap',
 ];
 
@@ -47,6 +47,13 @@ const SCAM_PHRASES = [
   /connect\s+(your\s+)?wallet/i, /seed\s+phrase|recovery\s+phrase|private\s+key/i,
   /you\s+(have\s+)?(been\s+)?(won|selected|chosen)/i, /limited\s+time/i,
   /discord\s+(staff|moderator|admin)\s+(here|team)/i, /account\s+(will\s+be\s+)?(suspended|disabled|banned)/i,
+];
+
+// Wording that asks for a wallet or a claim. Next to an unofficial link this is enough on its own.
+const WALLET_BAIT = [
+  /free\s+nitro/i, /air\s?drop/i, /claim\s+(your|the|my|free|now|reward)/i,
+  /(verify|connect|validate|sync)\s+(your\s+|the\s+)?wallet/i,
+  /seed\s+phrase|recovery\s+phrase|private\s+key/i,
 ];
 
 const TLD_FOR_BARE = [
@@ -186,7 +193,7 @@ function scoreLink(raw) {
     if (!brandHit) {
       for (const label of labels) {
         const l = deHomoglyph(label);
-        const b = BRANDS.find((x) => x.length >= 5 && Math.abs(x.length - l.length) <= 2 && levenshtein(x, l) <= 2);
+        const b = BRANDS.find((x) => x.length >= 5 && levenshtein(x, l) <= (x === 'popdex' ? 1 : 2));
         if (b) {
           add(2, `Look-alike of "${b}" (${label})`, true);
           break;
@@ -205,7 +212,7 @@ function scoreLink(raw) {
     if (SHORTENERS.has(reg)) add(1, 'URL shortener (hides real destination)');
   }
 
-  return { url: raw, host, score, strong, reasons };
+  return { url: raw, host, official, score, strong, reasons };
 }
 
 function analyze(text) {
@@ -228,12 +235,18 @@ function analyze(text) {
   if (phraseHits) context.push(`Scam-style wording (${phraseHits} match${phraseHits > 1 ? 'es' : ''})`);
   if (massPing && links.length) context.push('@everyone/@here ping together with a link');
 
+  const bait = WALLET_BAIT.some((re) => re.test(text));
+
   const flaggedLinks = links
     .map((l) => {
       let score = l.score;
       const reasons = [...l.reasons];
       // Context only helps push a link over the line, it never flags on its own.
-      if (l.score > 0 || l.strong) {
+      if (bait && !l.official) {
+        score += 2;
+        reasons.push('Wallet / claim wording next to an unofficial link');
+      }
+      if (score > 0 || l.strong) {
         score += context.length;
         reasons.push(...context);
       }
