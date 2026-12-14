@@ -35,7 +35,7 @@
 const fs = require('fs');
 const path = require('path');
 const { EmbedBuilder, PermissionFlagsBits } = require('discord.js');
-const { analyze, extractUrls, defang } = require('./detector');
+const { analyze, extractUrls } = require('./detector');
 
 const csv = (v) => String(v || '').split(',').map((s) => s.trim()).filter(Boolean);
 const bool = (v, d) => (v == null || v === '' ? d : String(v).toLowerCase() !== 'false');
@@ -331,7 +331,7 @@ class AntiScamGuard {
     });
   }
 
-  async report({ kind, title, message, content, reasons, links, actions, deleted, when }) {
+  async report({ kind, title, message, content, actions, deleted }) {
     let channel;
     try {
       channel = await this.client.channels.fetch(cfg.logChannelId);
@@ -342,50 +342,27 @@ class AntiScamGuard {
     if (!channel?.isTextBased()) return console.error('[antiscam] log channel is not a text channel.');
 
     const author = message.author;
-    const member = message.member;
-    const ch = message.channel;
     const color = { scam: 0xed4245, keyword: 0xfaa61a, link: 0x5865f2 }[kind];
 
-    const linkLines = links.map((l) => `• \`${defang(l.url).slice(0, 120)}\``).join('\n') || '—';
-    const safeText = `\`\`\`\n${clip(defang(content).replace(/```/g, "'''"), 900)}\n\`\`\``;
+    // Keep failures and timeouts visible; everything else is one short line.
+    const extra = actions.filter((x) => x.startsWith('❌') || x.startsWith('🔇'));
+    const action = [deleted ? 'message deleted' : 'flagged for review (not deleted)', ...extra].join('\n');
+
+    // Inside a code block, links are shown as typed but cannot be clicked.
+    const safeText = `\`\`\`\n${clip(content.replace(/```/g, "'''"), 1000)}\n\`\`\``;
 
     const embed = new EmbedBuilder()
       .setColor(color)
       .setTitle(title)
-      .setThumbnail(author.displayAvatarURL({ size: 128 }))
-      .addFields(
-        {
-          name: '👤 User',
-          value: `${author} — **${author.tag}**\nDisplay name: ${member?.displayName || author.globalName || author.username}\nID: \`${author.id}\``,
-        },
-        {
-          name: '📍 Channel',
-          value: `<#${ch.id}> (#${ch.name})${ch.parent ? `\nCategory: ${ch.parent.name}` : ''}`,
-          inline: true,
-        },
-        {
-          name: '🕒 Time',
-          value: `<t:${unix(when)}:F> (<t:${unix(when)}:R>)\n${readableTime(when)}`,
-          inline: true,
-        },
-        { name: '⚠️ Why it was reported', value: clip(reasons.map((r) => `• ${r}`).join('\n'), 1000) },
-        { name: '🔗 Link(s) (made unclickable)', value: clip(linkLines, 1000) },
-        { name: '💬 Message content (made unclickable)', value: safeText },
-        { name: '🛡️ Action taken', value: clip(actions.join('\n'), 1000) },
-        {
-          name: '🧾 Account info',
-          value: [
-            `Account created: <t:${unix(author.createdAt)}:R>`,
-            member?.joinedAt ? `Joined server: <t:${unix(member.joinedAt)}:R>` : null,
-            `Message ID: \`${message.id}\``,
-            !deleted && message.url ? `[Jump to message](${message.url})` : null,
-          ]
-            .filter(Boolean)
-            .join('\n'),
-        }
-      )
-      .setFooter({ text: `Link report • ${message.guild.name}` })
-      .setTimestamp(when);
+      .setDescription(
+        [
+          `**User:** ${author} (${author.username})`,
+          `**Channel:** <#${message.channel.id}>`,
+          `**Action:** ${action}`,
+          '**Message:**',
+          safeText,
+        ].join('\n')
+      );
 
     const payload = { embeds: [embed], allowedMentions: { parse: [] } };
     if (cfg.pingRoleId && kind === 'scam') {
