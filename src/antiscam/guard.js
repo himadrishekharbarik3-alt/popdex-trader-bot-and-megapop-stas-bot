@@ -186,6 +186,22 @@ class AntiScamGuard {
       const me = g.members.me;
       dbg(`server "${g.name}": bot ManageMessages=${me?.permissions.has('ManageMessages')} ModerateMembers=${me?.permissions.has('ModerateMembers')}`);
     }
+    // Lists every text channel where the bot is missing a permission.
+    for (const g of this.client.guilds.cache.values()) {
+      if (cfg.guildIds.size && !cfg.guildIds.has(g.id)) continue;
+      const me = g.members.me;
+      const channels = [...g.channels.cache.values()].filter((c) => [0, 5, 15].includes(c.type)); // text, announcement, forum
+      let blocked = 0;
+      for (const c of channels) {
+        const perms = c.permissionsFor(me);
+        const missing = ['ViewChannel', 'ReadMessageHistory', 'ManageMessages'].filter((n) => !perms?.has(n));
+        if (missing.length) {
+          blocked += 1;
+          dbg(`NO ACCESS #${c.name} (${c.parent?.name ?? 'no category'}): missing ${missing.join(', ')}`);
+        }
+      }
+      dbg(`channel check "${g.name}": ${channels.length - blocked} OK, ${blocked} with missing permissions`);
+    }
     dbg('Waiting for messages. Post a test message now; every message the bot sees is listed here.');
   }
 
