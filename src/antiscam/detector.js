@@ -75,6 +75,8 @@ const INVITE_RE = /^(?:[a-z]+:\/*)?(?:www\.)?(?:discord\.gg\/|discord(?:app)?\.c
 function hasMaskedLink(text) {
   const re = /\[([^\]]+)\]\(\s*<?([^)\s>]+)/g;
   for (const [, label, target] of normalizeText(text).matchAll(re)) {
+    // "# 🎫 | support-tickets" that is really a link: a fake channel mention
+    if (/^\s*#\s*(?:[^\p{L}\p{N}\s]|\p{Extended_Pictographic})/u.test(label) && parseHost(target)) return true;
     const shown = label.match(/(?:[a-z0-9-]+\.)+[a-z]{2,}/i);
     const real = parseHost(target);
     if (shown && real && registrable(shown[0].toLowerCase()) !== registrable(real.host)) return true;
