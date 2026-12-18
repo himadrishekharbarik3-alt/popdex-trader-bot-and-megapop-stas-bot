@@ -103,6 +103,7 @@ function pick(obj, dotPath) {
 }
 
 let warnedNoTicketsEndpoint = false;
+let lastTicketsError = null;
 
 async function getTotalTickets(epoch) {
   const { ticketsEndpoint, ticketsField } = config.megapop;
@@ -121,7 +122,19 @@ async function getTotalTickets(epoch) {
     let payload;
     if (/^https?:\/\//i.test(url)) {
       // Full URL (any host) — plain GET, accept either { data: {...} } or a bare object.
-      const res = await axios.get(url, { timeout: config.popdex.httpTimeoutMs });
+      // Some sites answer 403 to plain script requests, so send the headers a browser would.
+      const origin = new URL(url).origin;
+      const res = await axios.get(url, {
+        timeout: config.popdex.httpTimeoutMs,
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
+          Accept: 'application/json, text/plain, */*',
+          'Accept-Language': 'en-US,en;q=0.9',
+          Origin: origin,
+          Referer: `${origin}/`,
+        },
+      });
       payload = res.data && res.data.data !== undefined ? res.data.data : res.data;
     } else {
       // Path relative to the Popdex REST base — uses the { code, msg, data } envelope.
@@ -138,7 +151,11 @@ async function getTotalTickets(epoch) {
     }
     return value;
   } catch (err) {
-    console.error('[megapop] total tickets lookup failed:', err.message);
+    // Log a repeating failure once, not every refresh.
+    if (lastTicketsError !== err.message) {
+      lastTicketsError = err.message;
+      console.error('[megapop] total tickets lookup failed:', err.message);
+    }
     return null;
   }
 }
