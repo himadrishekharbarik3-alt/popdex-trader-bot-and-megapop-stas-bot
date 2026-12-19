@@ -34,8 +34,9 @@
 
 const fs = require('fs');
 const path = require('path');
-const { EmbedBuilder, PermissionFlagsBits } = require('discord.js');
+const { EmbedBuilder, PermissionFlagsBits, escapeMarkdown } = require('discord.js');
 const { analyze, extractUrls } = require('./detector');
+const telegram = require('./telegram');
 
 const csv = (v) => String(v || '').split(',').map((s) => s.trim()).filter(Boolean);
 const bool = (v, d) => (v == null || v === '' ? d : String(v).toLowerCase() !== 'false');
@@ -93,6 +94,15 @@ const cfg = {
   pingRoleId: process.env.ANTISCAM_PING_ROLE_ID || null,
   // Only watch these server IDs (comma list). Empty = every server the bot is in.
   guildIds: new Set(csv(process.env.ANTISCAM_GUILD_ID)),
+  // Second alert, in a private team channel (optional), tagging the team role.
+  teamChannelId: process.env.ANTISCAM_TEAM_CHANNEL_ID || null,
+  // One or more team roles to tag there (ANTISCAM_TEAM_ROLE_IDS=a,b,c; the old single ANTISCAM_TEAM_ROLE_ID still works).
+  teamRoleIds: [...new Set([...csv(process.env.ANTISCAM_TEAM_ROLE_IDS), ...csv(process.env.ANTISCAM_TEAM_ROLE_ID)])],
+  // Discord user IDs of team members who get a private DM for each scam (comma list).
+  dmUserIds: csv(process.env.ANTISCAM_DM_USER_IDS),
+  // Only send the team alerts (team channel, Discord DM, Telegram) for scams in these channels or categories.
+  // Empty = every channel. The normal report in the log channel is sent for every channel regardless.
+  alertChannelIds: new Set(csv(process.env.ANTISCAM_ALERT_CHANNEL_IDS)),
 };
 
 function readableTime(date) {
@@ -132,6 +142,8 @@ class AntiScamGuard {
       console.log('[antiscam] disabled (set ANTISCAM_LOG_CHANNEL_ID in .env to enable).');
       return;
     }
+
+    telegram.start();
 
     if (DEBUG) this.startupChecks().catch((e) => console.error('[antiscam:debug] startup check failed:', e));
 
@@ -364,16 +376,94 @@ class AntiScamGuard {
         ].join('\n')
       );
 
-    const payload = { embeds: [embed], allowedMentions: { parse: [] } };
-    if (cfg.pingRoleId && kind === 'scam') {
-      payload.content = `<@&${cfg.pingRoleId}>`;
-      payload.allowedMentions = { roles: [cfg.pingRoleId] };
-    }
+    // Mentioning the user in the message itself (not only inside the card) sends their
+    // name along with it, so phones show the tag instead of a raw ID.
+    const pingRole = cfg.pingRoleId && kind === 'scam';
+    const payload = {
+      content: [pingRole ? `<@&${cfg.pingRoleId}>` : null, `<@${author.id}>`].filter(Boolean).join(' '),
+      embeds: [embed],
+      allowedMentions: { users: [author.id], roles: pingRole ? [cfg.pingRoleId] : [] },
+    };
 
+    let sent = null;
     try {
-      await channel.send(payload);
+      sent = await channel.send(payload);
     } catch (e) {
       console.error('[antiscam] cannot post to log channel (needs View Channel, Send Messages, Embed Links):', e.message);
+    }
+
+    if (kind === 'scam' && this.inAlertScope(message)) await this.alertTeam({ message, content, action, sent, embed });
+  }
+
+  // True when team alerts apply to this channel (its ID, its category, or a thread's parent).
+  inAlertScope(message) {
+    if (!cfg.alertChannelIds.size) return true;
+    const ch = message.channel;
+    return [ch?.id, ch?.parentId, ch?.parent?.parentId].some((id) => id && cfg.alertChannelIds.has(id));
+  }
+
+  // Extra alerts for confirmed scams: private team channel (tagging the team roles), Discord DMs and Telegram.
+  async alertTeam({ message, content, action, sent, embed }) {
+    const a = message.author;
+    const name = message.member?.displayName || a.globalName || a.username;
+    const urgent = !action.startsWith('message deleted');
+
+    if (cfg.teamChannelId) {
+      try {
+        const ch = await this.client.channels.fetch(cfg.teamChannelId);
+        const roles = cfg.teamRoleIds;
+        await ch.send({
+          content: [roles.map((r) => `<@&${r}>`).join(' ') || null, sent?.url ? `Report: ${sent.url}` : null]
+            .filter(Boolean)
+            .join(' '),
+          embeds: [embed],
+          allowedMentions: { roles },
+        });
+      } catch (e) {
+        console.error('[antiscam] cannot post to team channel (needs View Channel, Send Messages, Embed Links):', e.message);
+      }
+    }
+
+    if (cfg.dmUserIds.length) {
+      const text = [
+        urgent
+          ? `🚨🚨 **SCAM NOT DELETED — remove it now** in **${message.guild.name}**`
+          : `🚨 **Scam link detected** in **${message.guild.name}**`,
+        `**User:** ${escapeMarkdown(name)} (${escapeMarkdown(a.username)}) — ID \`${a.id}\``,
+        `**Channel:** #${message.channel.name}`,
+        `**Action:** ${action.replace(/\n/g, ', ')}`,
+        sent?.url ? `**Report:** ${sent.url}` : null,
+        '**Message:**',
+        '```\n' + clip(content.replace(/```/g, "'''"), 800) + '\n```',
+      ]
+        .filter(Boolean)
+        .join('\n');
+      const results = await Promise.allSettled(
+        cfg.dmUserIds.map(async (id) => {
+          const user = await this.client.users.fetch(id);
+          await user.send({ content: text, allowedMentions: { parse: [] } });
+        })
+      );
+      results.forEach((r, i) => {
+        if (r.status === 'rejected') {
+          console.warn(`[antiscam] could not DM ${cfg.dmUserIds[i]} (DMs closed or wrong ID): ${r.reason?.message}`);
+        }
+      });
+    }
+
+    if (telegram.enabled) {
+      const text = [
+        urgent ? '🚨🚨 <b>SCAM NOT DELETED - remove it now</b>' : '🚨 <b>Scam link detected</b>',
+        `<b>Server:</b> ${telegram.esc(message.guild.name)}`,
+        `<b>User:</b> ${telegram.esc(name)} (${telegram.esc(a.username)}), ID <code>${a.id}</code>`,
+        `<b>Channel:</b> #${telegram.esc(message.channel.name)}`,
+        `<b>Action:</b> ${telegram.esc(action.replace(/\n/g, ', '))}`,
+        sent?.url ? `<b>Report:</b> ${telegram.esc(sent.url)}` : null,
+        `<pre>${telegram.esc(clip(content, 800))}</pre>`,
+      ]
+        .filter(Boolean)
+        .join('\n');
+      await telegram.notify(text);
     }
   }
 }
