@@ -14,11 +14,26 @@
 
 // Built in, nothing to configure: only used so the REAL sites below are not
 // mistaken for fakes when we look for look-alike domains.
+// Extra domains you trust, skipped by every rule (ANTISCAM_ALLOWED_DOMAINS=docs.example.com,partner.io).
+const EXTRA_ALLOWED = String(process.env.ANTISCAM_ALLOWED_DOMAINS || '')
+  .split(',')
+  .map((x) => x.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, ''))
+  .filter(Boolean);
+
+// Free hosting / tunnel sites. Anyone can publish a page there in a minute, so scammers use them for fake claim and
+// wallet-connect pages. A link to one is flagged unless the domain is in ANTISCAM_ALLOWED_DOMAINS.
+const FREE_HOSTING = [
+  'vercel.app', 'netlify.app', 'pages.dev', 'workers.dev', 'web.app', 'firebaseapp.com', 'glitch.me',
+  'repl.co', 'replit.app', 'onrender.com', 'herokuapp.com', 'surge.sh', 'webflow.io', 'wixsite.com',
+  'weebly.com', 'carrd.co', 'notion.site', 'framer.website', 'framer.app', 'github.io', 'blogspot.com',
+  'ngrok-free.app', 'ngrok.io', 'trycloudflare.com', 'duckdns.org',
+];
+
 const OFFICIAL = new Set([
   'discord.com', 'discord.gg', 'discordapp.com', 'discordapp.net', 'discord.media',
   'discord.new', 'discord.gift', 'discord.gifts', 'discord.status', 'discordstatus.com',
   'steamcommunity.com', 'steampowered.com',
-  'popdex.xyz', 'github.com', 'githubusercontent.com',
+  'popdex.xyz', 'popdex.org', 'github.com', 'githubusercontent.com',
   'tenor.com', 'giphy.com', 'imgur.com',
   'google.com', 'youtube.com', 'youtu.be', 'twitter.com', 'x.com', 't.me', 'telegram.org',
   'wikipedia.org', 'metamask.io', 'opensea.io', 'binance.com', 'coinbase.com',
@@ -76,7 +91,7 @@ function hasMaskedLink(text) {
   const re = /\[([^\]]+)\]\(\s*<?([^)\s>]+)/g;
   for (const [, label, target] of normalizeText(text).matchAll(re)) {
     // "# 🎫 | support-tickets" that is really a link: a fake channel mention
-    if (/^\s*#\s*(?:[^\p{L}\p{N}\s]|\p{Extended_Pictographic})/u.test(label) && parseHost(target)) return true;
+    if (/^[\s`*_~]*#\s*(?:[^\p{L}\p{N}\s]|\p{Extended_Pictographic})/u.test(label) && parseHost(target)) return true;
     const shown = label.match(/(?:[a-z0-9-]+\.)+[a-z]{2,}/i);
     const real = parseHost(target);
     if (shown && real && registrable(shown[0].toLowerCase()) !== registrable(real.host)) return true;
@@ -201,7 +216,7 @@ function scoreLink(raw) {
     if (isStrong) strong = true;
   };
 
-  const official = matchesDomain(OFFICIAL, host);
+  const official = matchesDomain(OFFICIAL, host) || EXTRA_ALLOWED.some((d) => host === d || host.endsWith(`.${d}`));
 
   if (!official) {
     const reg = registrable(host);
@@ -231,6 +246,10 @@ function scoreLink(raw) {
     // "rebrand\uFF61ly": a look-alike dot in the domain is only used to dodge filters
     const authority = raw.replace(/^[a-z]+:\/*/i, '').split(/[/?#]/)[0];
     if (/[\u3002\uFF0E\uFF61][a-z]/i.test(authority)) add(3, 'Disguised dot in the domain', true);
+
+    if (FREE_HOSTING.some((d) => host === d || host.endsWith(`.${d}`))) {
+      add(2, 'Free hosting site (often used for fake claim / wallet pages)');
+    }
 
     const tld = host.split('.').pop();
     if (SUSPICIOUS_TLDS.has(tld)) add(1, `Suspicious TLD .${tld}`);
